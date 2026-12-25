@@ -2,9 +2,11 @@
 # meta-check.sh — 检测 VPS / 代理出口 IP 是否被 Meta「送中」或误判地区
 # Repo: https://github.com/aoomee/meta-geo-check
 #
-# 原理：通过 Meta 旗下两个公开端点交叉提取其内部 GeoIP 国家代码，并与真实 IP 归属比对：
-#   1. https://www.meta.com/legal/  -> DollyLocalizationConfig.country
-#   2. https://www.instagram.com/   -> PolarisSiteData.country_code
+# 原理：并发请求 Meta 全家桶 4 个公开端点，交叉提取其内部 GeoIP 国家代码并与实际位置比对：
+#   1. https://www.meta.com/legal/         -> DollyLocalizationConfig.country (不带 Accept-Language 避免偏差)
+#   2. https://www.facebook.com/business/  -> "country":"XX","salesRegion"
+#   3. https://www.instagram.com/          -> PolarisSiteData.country_code
+#   4. https://www.whatsapp.com/           -> ipCountry:"XX"
 #
 # 用法：
 #   ./meta-check.sh                              # 自动检测 IPv4 & IPv6 双栈
@@ -15,14 +17,14 @@
 #   ./meta-check.sh -v                           # 显示 HTTP 状态码等调试信息
 #
 # 退出码：
-#   0 = 正常（未送中且与实际归属一致）
-#   1 = 已送中（Meta 或 Instagram 判定为 CN）
-#   2 = 地区异常（地区偏移 / 双端不一致 / 误判为受限地区）
+#   0 = 正常（未送中且与实际位置一致）
+#   1 = 已送中（任意端点判定为 CN）
+#   2 = 地区异常（地区偏移 / 多端不一致 / 误判为受限地区）
 #   3 = 检测失败（网络不通或被风控拦截）
 
 set -uo pipefail
 
-VERSION="1.1"
+VERSION="1.2"
 MODE="auto"
 PROXY=""
 IFACE=""
@@ -33,6 +35,12 @@ USE_COLOR=1
 
 UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 START_TS=$(date +%s)
+
+TMP_DIR=""
+cleanup() {
+  [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -103,6 +111,10 @@ CURL_COMPRESS=()
 if curl --help all 2>/dev/null | grep -q -- '--compressed'; then
   CURL_COMPRESS=(--compressed)
 fi
+
+to_upper() {
+  printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
 
 country_name() {
   case "$1" in
@@ -218,7 +230,7 @@ print_footer() {
   elapsed=$((end_ts - START_TS))
   now_str=$(date '+%Y-%m-%d %H:%M:%S')
   printf '%s──────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RST"
-  printf '  %s检测完成  ·  耗时 %ss  ·  %s%s\n\n' \
+  printf '  %s检测完成  ·  耗时 %ss  ·  四源: Meta / FB / IG / WA  ·  %s%s\n\n' \
     "$C_DIM" "$elapsed" "$now_str" "$C_RST"
 }
 
@@ -239,46 +251,59 @@ json_field() {
     | sed -E "s/^\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"$/\1/"
 }
 
-fetch_with_code() {
-  local url="$1"
-  shift
-  local raw
-  raw=$("${CURL_BASE[@]}" "$@" -w $'\n%{http_code}' "$url" 2>/dev/null) || true
-  if [[ "$raw" == *$'\n'* ]]; then
-    RESP_CODE="${raw##*$'\n'}"
-    RESP_BODY="${raw%$'\n'*}"
-  else
-    RESP_CODE="${raw:-000}"
-    RESP_BODY=""
-  fi
+fetch_to_file() {
+  local out_body="$1" out_code="$2" url="$3"
+  shift 3
+  local code
+  code=$("${CURL_BASE[@]}" "$@" -o "$out_body" -w '%{http_code}' "$url" 2>/dev/null) || true
+  printf '%s' "${code:-000}" > "$out_code"
 }
 
-parse_meta_legal_country() {
-  local html="$1" c=""
-  c=$(printf '%s' "$html" \
-    | grep -oE 'DollyLocalizationConfig[^}]{0,200}"country"[[:space:]]*:[[:space:]]*"[A-Z]{2}"' \
-    | grep -oE '"country"[[:space:]]*:[[:space:]]*"[A-Z]{2}"' \
-    | head -n 1 | sed -E 's/.*"([A-Z]{2})".*/\1/')
+parse_meta_legal_file() {
+  local f="$1" c=""
+  [[ -s "$f" ]] || return 0
+  c=$(grep -oE 'DollyLocalizationConfig[^}]{0,200}"country"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' "$f" \
+    | grep -oE '"country"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' \
+    | head -n 1 | sed -E 's/.*"([A-Za-z]{2})".*/\1/')
   if [[ -z "$c" ]]; then
-    c=$(printf '%s' "$html" \
-      | grep -oE '"country"[[:space:]]*:[[:space:]]*"[A-Z]{2}"' \
-      | head -n 1 | sed -E 's/.*"([A-Z]{2})".*/\1/')
+    c=$(grep -oE '"country"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' "$f" \
+      | head -n 1 | sed -E 's/.*"([A-Za-z]{2})".*/\1/')
   fi
-  printf '%s' "$c"
+  to_upper "$c"
 }
 
-parse_instagram_country() {
-  local html="$1" c=""
-  c=$(printf '%s' "$html" \
-    | grep -oE 'PolarisSiteData[^}]{0,200}"country_code"[[:space:]]*:[[:space:]]*"[A-Z]{2}"' \
-    | grep -oE '"country_code"[[:space:]]*:[[:space:]]*"[A-Z]{2}"' \
-    | head -n 1 | sed -E 's/.*"([A-Z]{2})".*/\1/')
+parse_fb_business_file() {
+  local f="$1" c=""
+  [[ -s "$f" ]] || return 0
+  c=$(grep -oE '"country"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"[[:space:]]*,[[:space:]]*"salesRegion"' "$f" \
+    | head -n 1 | sed -E 's/.*"country"[[:space:]]*:[[:space:]]*"([A-Za-z]{2})".*/\1/')
+  to_upper "$c"
+}
+
+parse_instagram_file() {
+  local f="$1" c=""
+  [[ -s "$f" ]] || return 0
+  c=$(grep -oE 'PolarisSiteData[^}]{0,200}"country_code"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' "$f" \
+    | grep -oE '"country_code"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' \
+    | head -n 1 | sed -E 's/.*"([A-Za-z]{2})".*/\1/')
   if [[ -z "$c" ]]; then
-    c=$(printf '%s' "$html" \
-      | grep -oE '"country_code"[[:space:]]*:[[:space:]]*"[A-Z]{2}"' \
-      | head -n 1 | sed -E 's/.*"([A-Z]{2})".*/\1/')
+    c=$(grep -oE '"country_code"[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' "$f" \
+      | head -n 1 | sed -E 's/.*"([A-Za-z]{2})".*/\1/')
   fi
-  printf '%s' "$c"
+  to_upper "$c"
+}
+
+parse_whatsapp_file() {
+  local f="$1" c=""
+  [[ -s "$f" ]] || return 0
+  c=$(grep -oE '"?ipCountry"?[[:space:]]*:[[:space:]]*"[A-Za-z]{2}"' "$f" \
+    | head -n 1 | sed -E 's/.*ipCountry"?[[:space:]]*:[[:space:]]*"([A-Za-z]{2})".*/\1/')
+  to_upper "$c"
+}
+
+file_is_blocked() {
+  local f="$1"
+  [[ -s "$f" ]] && grep -qE '__rd_verify_|executeChallenge|Temporarily Blocked' "$f" 2>/dev/null
 }
 
 fetch_real_ip_info() {
@@ -292,7 +317,7 @@ fetch_real_ip_info() {
   body=$("${CURL_BASE[@]}" -A "curl/8.0" "https://ipinfo.io/json" 2>/dev/null) || true
   if [[ "$body" == *'"ip"'* ]]; then
     REAL_IP=$(json_field "$body" "ip")
-    REAL_CC=$(json_field "$body" "country")
+    REAL_CC=$(to_upper "$(json_field "$body" "country")")
     REAL_CITY=$(json_field "$body" "city")
     REAL_ORG=$(json_field "$body" "org")
     [[ -n "$REAL_IP" && -n "$REAL_CC" ]] && return 0
@@ -302,7 +327,7 @@ fetch_real_ip_info() {
   body=$("${CURL_BASE[@]}" -A "$UA" "https://api.ip.sb/geoip" 2>/dev/null) || true
   if [[ "$body" == *'"ip"'* ]]; then
     REAL_IP=$(json_field "$body" "ip")
-    REAL_CC=$(json_field "$body" "country_code")
+    REAL_CC=$(to_upper "$(json_field "$body" "country_code")")
     REAL_CITY=$(json_field "$body" "city")
     REAL_ORG=$(json_field "$body" "organization")
     [[ -n "$REAL_IP" && -n "$REAL_CC" ]] && return 0
@@ -312,7 +337,7 @@ fetch_real_ip_info() {
   body=$("${CURL_BASE[@]}" -A "$UA" "https://ifconfig.co/json" 2>/dev/null) || true
   if [[ "$body" == *'"ip"'* ]]; then
     REAL_IP=$(json_field "$body" "ip")
-    REAL_CC=$(json_field "$body" "country_iso")
+    REAL_CC=$(to_upper "$(json_field "$body" "country_iso")")
     REAL_CITY=$(json_field "$body" "city")
     REAL_ORG=$(json_field "$body" "asn_org")
     [[ -n "$REAL_IP" && -n "$REAL_CC" ]] && return 0
@@ -322,7 +347,7 @@ fetch_real_ip_info() {
   body=$("${CURL_BASE[@]}" -A "curl/8.0" "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null) || true
   if [[ "$body" == *'ip='* ]]; then
     REAL_IP=$(printf '%s\n' "$body" | sed -n 's/^ip=//p' | head -n 1)
-    REAL_CC=$(printf '%s\n' "$body" | sed -n 's/^loc=//p' | head -n 1)
+    REAL_CC=$(to_upper "$(printf '%s\n' "$body" | sed -n 's/^loc=//p' | head -n 1)")
     [[ -n "$REAL_IP" ]] && return 0
   fi
 
@@ -330,7 +355,7 @@ fetch_real_ip_info() {
 }
 
 format_probe_line() {
-  local cc="$1" code="$2" body="$3"
+  local cc="$1" code="$2" body_file="$3"
   local dbg=""
   [[ "$VERBOSE" -eq 1 ]] && dbg=" ${C_DIM}[HTTP ${code}]${C_RST}"
 
@@ -346,13 +371,24 @@ format_probe_line() {
     else
       printf '%s%s%s  %s✔ 与实际位置一致%s%s' "$C_BGREEN" "$name" "$C_RST" "$C_GREEN" "$C_RST" "$dbg"
     fi
-  elif [[ "$body" == *'__rd_verify_'* ]]; then
+  elif file_is_blocked "$body_file" || [[ "$code" == "403" || "$code" == "451" ]]; then
     printf '%s请求被风控拦截%s%s' "$C_YELLOW" "$C_RST" "$dbg"
   elif [[ "$code" == "000" || -z "$code" ]]; then
     printf '%s连接超时或无法访问%s%s' "$C_YELLOW" "$C_RST" "$dbg"
   else
     printf '%s未能获取地区信息%s%s' "$C_YELLOW" "$C_RST" "$dbg"
   fi
+}
+
+join_list() {
+  local sep="$1"
+  shift
+  local out="" item
+  for item in "$@"; do
+    [[ -n "$out" ]] && out+="$sep"
+    out+="$item"
+  done
+  printf '%s' "$out"
 }
 
 run_check() {
@@ -369,82 +405,115 @@ run_check() {
     fi
   fi
 
-  local -a META_HEADERS=(
+  local work="${TMP_DIR}/stack_${ip_ver:-proxy}"
+  mkdir -p "$work"
+
+  local -a BASE_HEADERS=(
     -A "$UA"
     -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-    -H "Accept-Language: en-US,en;q=0.9"
     -H "Sec-Fetch-Mode: navigate"
     -H "Sec-Fetch-Site: none"
     -H "Sec-Fetch-Dest: document"
   )
+  local -a LANG_HEADERS=(
+    "${BASE_HEADERS[@]}"
+    -H "Accept-Language: en-US,en;q=0.9"
+  )
 
-  # 1. meta.com/legal/
-  fetch_with_code "https://www.meta.com/legal/" "${META_HEADERS[@]}"
-  local meta_code="$RESP_CODE" meta_body="$RESP_BODY"
-  local meta_cc
-  meta_cc=$(parse_meta_legal_country "$meta_body")
+  # 并发请求 Meta 全家桶 4 个公开端点
+  fetch_to_file "$work/meta.html" "$work/meta.code" "https://www.meta.com/legal/" "${BASE_HEADERS[@]}" &
+  local pid_meta=$!
+  fetch_to_file "$work/fb.html"   "$work/fb.code"   "https://www.facebook.com/business/" "${LANG_HEADERS[@]}" &
+  local pid_fb=$!
+  fetch_to_file "$work/ig.html"   "$work/ig.code"   "https://www.instagram.com/" "${LANG_HEADERS[@]}" &
+  local pid_ig=$!
+  fetch_to_file "$work/wa.html"   "$work/wa.code"   "https://www.whatsapp.com/" "${LANG_HEADERS[@]}" &
+  local pid_wa=$!
 
-  # 2. instagram.com/
-  fetch_with_code "https://www.instagram.com/" "${META_HEADERS[@]}"
-  local ig_code="$RESP_CODE" ig_body="$RESP_BODY"
-  local ig_cc
-  ig_cc=$(parse_instagram_country "$ig_body")
+  wait "$pid_meta" "$pid_fb" "$pid_ig" "$pid_wa" 2>/dev/null || true
+
+  local meta_code fb_code ig_code wa_code
+  meta_code=$(cat "$work/meta.code" 2>/dev/null || printf '000')
+  fb_code=$(cat "$work/fb.code" 2>/dev/null || printf '000')
+  ig_code=$(cat "$work/ig.code" 2>/dev/null || printf '000')
+  wa_code=$(cat "$work/wa.code" 2>/dev/null || printf '000')
+
+  local meta_cc fb_cc ig_cc wa_cc
+  meta_cc=$(parse_meta_legal_file "$work/meta.html")
+  fb_cc=$(parse_fb_business_file "$work/fb.html")
+  ig_cc=$(parse_instagram_file "$work/ig.html")
+  wa_cc=$(parse_whatsapp_file "$work/wa.html")
+
+  # 统计 4 源结果
+  local -a names=("Meta 官网" "Facebook" "Instagram" "WhatsApp")
+  local -a codes=("$meta_cc" "$fb_cc" "$ig_cc" "$wa_cc")
+  local -a cn_list=() restricted_list=() diff_list=() valid_ccs=()
+  local ok_cnt=0 i nm cc first_cc="" all_same=1
+
+  for i in 0 1 2 3; do
+    nm="${names[$i]}"
+    cc="${codes[$i]}"
+    [[ -z "$cc" ]] && continue
+    ((ok_cnt+=1))
+    valid_ccs+=("$cc")
+    if [[ -z "$first_cc" ]]; then
+      first_cc="$cc"
+    elif [[ "$cc" != "$first_cc" ]]; then
+      all_same=0
+    fi
+
+    if [[ "$cc" == "CN" ]]; then
+      cn_list+=("$nm")
+    elif is_restricted_cc "$cc" && [[ "$cc" != "$REAL_CC" ]]; then
+      restricted_list+=("${nm}→$(format_cc "$cc")")
+    elif [[ -n "$REAL_CC" && "$cc" != "$REAL_CC" ]]; then
+      diff_list+=("${nm}→$(format_cc "$cc")")
+    fi
+  done
 
   # 综合判定
   local rc=0 dot_color="$C_BGREEN" bar_color="$C_GREEN" verdict=""
-  if [[ "$meta_cc" == "CN" && "$ig_cc" == "CN" ]]; then
+  if [[ "${#cn_list[@]}" -gt 0 ]]; then
     rc=1
     dot_color="$C_BRED"
     bar_color="$C_RED"
-    verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}Meta 与 Instagram 均判定为中国大陆 (CN)${C_RST}"
-  elif [[ "$meta_cc" == "CN" ]]; then
-    rc=1
-    dot_color="$C_BRED"
-    bar_color="$C_RED"
-    verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}Meta 官网已判定为中国大陆 (CN)${C_RST}"
-  elif [[ "$ig_cc" == "CN" ]]; then
-    rc=1
-    dot_color="$C_BRED"
-    bar_color="$C_RED"
-    verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}Instagram 已判定为中国大陆 (CN)${C_RST}"
-  elif [[ -z "$meta_cc" && -z "$ig_cc" ]]; then
+    if [[ "${#cn_list[@]}" -eq "$ok_cnt" ]]; then
+      verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}Meta 全家桶均判定为中国大陆 (CN)${C_RST}"
+    else
+      verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}$(join_list '、' "${cn_list[@]}") 已判定为中国大陆 (CN)${C_RST}"
+    fi
+  elif [[ "$ok_cnt" -eq 0 ]]; then
     rc=3
     dot_color="$C_BYELLOW"
     bar_color="$C_YELLOW"
     verdict="${C_BYELLOW}? 检测失败${C_RST}  ${C_DIM}无法读取地区，请检查网络或代理${C_RST}"
-  elif [[ -n "$meta_cc" && -n "$ig_cc" && "$meta_cc" != "$ig_cc" ]]; then
+  elif [[ "${#restricted_list[@]}" -gt 0 ]]; then
     rc=2
-    if { is_restricted_cc "$meta_cc" && [[ "$meta_cc" != "$REAL_CC" ]]; } || \
-       { is_restricted_cc "$ig_cc" && [[ "$ig_cc" != "$REAL_CC" ]]; }; then
-      dot_color="$C_BRED"
-      bar_color="$C_RED"
-      if is_restricted_cc "$ig_cc" && [[ "$ig_cc" != "$REAL_CC" ]]; then
-        verdict="${C_BRED}✖ 部分异常${C_RST}  ${C_DIM}Instagram 被误判到受限地区 $(format_cc "$ig_cc")${C_RST}"
-      else
-        verdict="${C_BRED}✖ 部分异常${C_RST}  ${C_DIM}Meta 官网被误判到受限地区 $(format_cc "$meta_cc")${C_RST}"
-      fi
+    dot_color="$C_BRED"
+    bar_color="$C_RED"
+    verdict="${C_BRED}✖ 误判为受限地区${C_RST}  ${C_DIM}$(join_list '，' "${restricted_list[@]}")${C_RST}"
+  elif [[ "$all_same" -eq 0 ]]; then
+    rc=2
+    dot_color="$C_BYELLOW"
+    bar_color="$C_YELLOW"
+    if [[ "${#diff_list[@]}" -gt 0 ]]; then
+      verdict="${C_BYELLOW}▲ 判定不一致${C_RST}  ${C_DIM}偏移项: $(join_list '，' "${diff_list[@]}")${C_RST}"
     else
-      dot_color="$C_BYELLOW"
-      bar_color="$C_YELLOW"
-      verdict="${C_BYELLOW}▲ 判定不一致${C_RST}  ${C_DIM}Meta 判为 $(format_cc "$meta_cc")，IG 判为 $(format_cc "$ig_cc")${C_RST}"
+      verdict="${C_BYELLOW}▲ 判定不一致${C_RST}  ${C_DIM}各平台识别地区存在差异，存在风控风险${C_RST}"
     fi
+  elif [[ -n "$REAL_CC" && "$first_cc" != "$REAL_CC" ]]; then
+    rc=2
+    dot_color="$C_BYELLOW"
+    bar_color="$C_YELLOW"
+    verdict="${C_BYELLOW}▲ 地区偏移${C_RST}  ${C_DIM}实际为 $(format_cc "$REAL_CC")，但 Meta 系均识别为 $(format_cc "$first_cc")${C_RST}"
   else
-    local effective_cc="${meta_cc:-$ig_cc}"
-    if is_restricted_cc "$effective_cc" && [[ "$effective_cc" != "$REAL_CC" ]]; then
-      rc=2
-      dot_color="$C_BRED"
-      bar_color="$C_RED"
-      verdict="${C_BRED}✖ 误判为受限地区${C_RST}  ${C_DIM}被识别为 $(format_cc "$effective_cc")，存在封锁风险${C_RST}"
-    elif [[ -n "$REAL_CC" && "$effective_cc" != "$REAL_CC" ]]; then
-      rc=2
-      dot_color="$C_BYELLOW"
-      bar_color="$C_YELLOW"
-      verdict="${C_BYELLOW}▲ 地区偏移${C_RST}  ${C_DIM}实际为 $(format_cc "$REAL_CC")，但被识别为 $(format_cc "$effective_cc")${C_RST}"
+    rc=0
+    dot_color="$C_BGREEN"
+    bar_color="$C_GREEN"
+    if [[ "$ok_cnt" -eq 4 ]]; then
+      verdict="${C_BGREEN}✔ 正常未送中${C_RST}  ${C_DIM}4 项均识别为 $(format_cc "$first_cc")，与实际位置一致${C_RST}"
     else
-      rc=0
-      dot_color="$C_BGREEN"
-      bar_color="$C_GREEN"
-      verdict="${C_BGREEN}✔ 正常未送中${C_RST}  ${C_DIM}识别为 $(format_cc "$effective_cc")，与实际位置一致${C_RST}"
+      verdict="${C_BGREEN}✔ 正常未送中${C_RST}  ${C_DIM}${ok_cnt}/4 项成功，均识别为 $(format_cc "$first_cc")${C_RST}"
     fi
   fi
 
@@ -467,11 +536,19 @@ run_check() {
 
   printf '  %s│%s %sMeta 官网 %s  %s\n' \
     "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
-    "$(format_probe_line "$meta_cc" "$meta_code" "$meta_body")"
+    "$(format_probe_line "$meta_cc" "$meta_code" "$work/meta.html")"
+
+  printf '  %s│%s %sFacebook  %s  %s\n' \
+    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
+    "$(format_probe_line "$fb_cc" "$fb_code" "$work/fb.html")"
 
   printf '  %s│%s %sInstagram %s  %s\n' \
     "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
-    "$(format_probe_line "$ig_cc" "$ig_code" "$ig_body")"
+    "$(format_probe_line "$ig_cc" "$ig_code" "$work/ig.html")"
+
+  printf '  %s│%s %sWhatsApp  %s  %s\n' \
+    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
+    "$(format_probe_line "$wa_cc" "$wa_code" "$work/wa.html")"
 
   printf '  %s└%s %s检测结论  %s  %s\n\n' \
     "$bar_color" "$C_RST" "$C_DIM" "$C_RST" "$verdict"
@@ -490,6 +567,8 @@ merge_rc() {
   else printf '0'
   fi
 }
+
+TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t meta-check)
 
 print_banner
 
