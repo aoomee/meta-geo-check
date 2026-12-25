@@ -2,29 +2,18 @@
 # meta-check.sh — 检测 VPS / 代理出口 IP 是否被 Meta「送中」或误判地区
 # Repo: https://github.com/aoomee/meta-geo-check
 #
-# 原理：并发请求 Meta 全家桶 4 个公开端点，交叉提取其内部 GeoIP 国家代码并与实际位置比对：
-#   1. https://www.meta.com/legal/         -> DollyLocalizationConfig.country (不带 Accept-Language 避免偏差)
-#   2. https://www.facebook.com/business/  -> "country":"XX","salesRegion"
-#   3. https://www.instagram.com/          -> PolarisSiteData.country_code
-#   4. https://www.whatsapp.com/           -> ipCountry:"XX"
-#
 # 用法：
-#   ./meta-check.sh                              # 自动检测 IPv4 & IPv6 双栈
+#   ./meta-check.sh                              # 自动检测 IPv4 & IPv6
 #   ./meta-check.sh -4                           # 仅检测 IPv4
 #   ./meta-check.sh -6                           # 仅检测 IPv6
-#   ./meta-check.sh -x socks5h://127.0.0.1:7890  # 走指定代理检测
+#   ./meta-check.sh -x socks5h://127.0.0.1:7890  # 走指定代理
 #   ./meta-check.sh -I eth0                      # 指定出口网卡或源 IP
-#   ./meta-check.sh -v                           # 显示 HTTP 状态码等调试信息
+#   ./meta-check.sh -v                           # 显示 ASN / HTTP 状态码
 #
-# 退出码：
-#   0 = 正常（未送中且与实际位置一致）
-#   1 = 已送中（任意端点判定为 CN）
-#   2 = 地区异常（地区偏移 / 多端不一致 / 误判为受限地区）
-#   3 = 检测失败（网络不通或被风控拦截）
+# 退出码：0=正常  1=送中(CN)  2=受限/偏移/不一致  3=检测失败
 
 set -uo pipefail
 
-VERSION="1.2"
 MODE="auto"
 PROXY=""
 IFACE=""
@@ -34,7 +23,6 @@ USE_COLOR=1
 [[ -t 1 ]] || USE_COLOR=0
 
 UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-START_TS=$(date +%s)
 
 TMP_DIR=""
 cleanup() {
@@ -46,18 +34,16 @@ usage() {
   cat <<'EOF'
 用法: meta-check.sh [选项] [代理URL]
 
-选项:
   -4, --ipv4              仅检测 IPv4
   -6, --ipv6              仅检测 IPv6
-  -x, --proxy <URL>       通过代理检测 (如 socks5h://127.0.0.1:7890, http://127.0.0.1:8080)
-  -I, --interface <NAME>  绑定出口网卡或源 IP (多 IP VPS 适用)
-  -t, --timeout <SEC>     单次请求超时秒数 (默认: 15)
-  -v, --verbose           显示详细调试信息 (如 HTTP 状态码)
-      --no-color          关闭终端彩色输出
-  -h, --help              显示此帮助信息
+  -x, --proxy <URL>       通过代理检测 (如 socks5h://127.0.0.1:7890)
+  -I, --interface <NAME>  绑定出口网卡或源 IP
+  -t, --timeout <SEC>     超时秒数 (默认: 15)
+  -v, --verbose           显示 ASN 及 HTTP 状态码
+      --no-color          关闭彩色输出
+  -h, --help              显示帮助
 
-退出码:
-  0 = 正常  |  1 = 已送中(CN)  |  2 = 地区偏移/受限/分裂  |  3 = 检测失败
+退出码: 0=正常  1=送中(CN)  2=异常/偏移  3=失败
 EOF
 }
 
@@ -86,7 +72,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if ! command -v curl >/dev/null 2>&1; then
-  echo "错误: 未找到 curl，请先安装 curl" >&2
+  echo "错误: 未找到 curl" >&2
   exit 3
 fi
 
@@ -97,14 +83,13 @@ if [[ "$USE_COLOR" -eq 1 ]]; then
   C_BGREEN=$'\033[1;32m'
   C_YELLOW=$'\033[33m'
   C_BYELLOW=$'\033[1;33m'
-  C_CYAN=$'\033[36m'
   C_BCYAN=$'\033[1;36m'
   C_DIM=$'\033[2m'
   C_BOLD=$'\033[1m'
   C_RST=$'\033[0m'
 else
   C_RED="" C_BRED="" C_GREEN="" C_BGREEN="" C_YELLOW="" C_BYELLOW=""
-  C_CYAN="" C_BCYAN="" C_DIM="" C_BOLD="" C_RST=""
+  C_BCYAN="" C_DIM="" C_BOLD="" C_RST=""
 fi
 
 CURL_COMPRESS=()
@@ -174,7 +159,7 @@ country_name() {
     CO) printf '哥伦比亚' ;;
     TR) printf '土耳其' ;;
     AE) printf '阿联酋' ;;
-    SA) printf '沙特阿拉伯' ;;
+    SA) printf '沙特' ;;
     IL) printf '以色列' ;;
     ZA) printf '南非' ;;
     EG) printf '埃及' ;;
@@ -190,48 +175,14 @@ is_restricted_cc() {
   esac
 }
 
-format_cc() {
+cc_with_cn() {
   local cc="$1" cn
   cn=$(country_name "$cc")
   if [[ -n "$cn" ]]; then
-    printf '%s (%s)' "$cn" "$cc"
+    printf '%s %s' "$cc" "$cn"
   else
     printf '%s' "$cc"
   fi
-}
-
-print_banner() {
-  local mode_text="IPv4 / IPv6 双栈"
-  if [[ -n "$PROXY" && "$MODE" == "auto" ]]; then
-    mode_text="代理模式"
-  elif [[ "$MODE" == "4" ]]; then
-    mode_text="仅 IPv4"
-  elif [[ "$MODE" == "6" ]]; then
-    mode_text="仅 IPv6"
-  fi
-
-  printf '\n'
-  printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$C_CYAN" "$C_RST"
-  printf '  %sMeta 送中检测%s  %s·  v%s  ·  %s%s\n' \
-    "$C_BOLD" "$C_RST" "$C_DIM" "$VERSION" "$mode_text" "$C_RST"
-  printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$C_CYAN" "$C_RST"
-  if [[ -n "$PROXY" ]]; then
-    printf '  %s代理通道%s  %s\n' "$C_DIM" "$C_RST" "$PROXY"
-  fi
-  if [[ -n "$IFACE" ]]; then
-    printf '  %s绑定出口%s  %s\n' "$C_DIM" "$C_RST" "$IFACE"
-  fi
-  printf '\n'
-}
-
-print_footer() {
-  local end_ts elapsed now_str
-  end_ts=$(date +%s)
-  elapsed=$((end_ts - START_TS))
-  now_str=$(date '+%Y-%m-%d %H:%M:%S')
-  printf '%s──────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RST"
-  printf '  %s检测完成  ·  耗时 %ss  ·  四源: Meta / FB / IG / WA  ·  %s%s\n\n' \
-    "$C_DIM" "$elapsed" "$now_str" "$C_RST"
 }
 
 build_curl_base() {
@@ -313,7 +264,6 @@ fetch_real_ip_info() {
   REAL_ORG=""
 
   local body
-  # 1. ipinfo.io
   body=$("${CURL_BASE[@]}" -A "curl/8.0" "https://ipinfo.io/json" 2>/dev/null) || true
   if [[ "$body" == *'"ip"'* ]]; then
     REAL_IP=$(json_field "$body" "ip")
@@ -323,7 +273,6 @@ fetch_real_ip_info() {
     [[ -n "$REAL_IP" && -n "$REAL_CC" ]] && return 0
   fi
 
-  # 2. api.ip.sb
   body=$("${CURL_BASE[@]}" -A "$UA" "https://api.ip.sb/geoip" 2>/dev/null) || true
   if [[ "$body" == *'"ip"'* ]]; then
     REAL_IP=$(json_field "$body" "ip")
@@ -333,7 +282,6 @@ fetch_real_ip_info() {
     [[ -n "$REAL_IP" && -n "$REAL_CC" ]] && return 0
   fi
 
-  # 3. ifconfig.co
   body=$("${CURL_BASE[@]}" -A "$UA" "https://ifconfig.co/json" 2>/dev/null) || true
   if [[ "$body" == *'"ip"'* ]]; then
     REAL_IP=$(json_field "$body" "ip")
@@ -343,7 +291,6 @@ fetch_real_ip_info() {
     [[ -n "$REAL_IP" && -n "$REAL_CC" ]] && return 0
   fi
 
-  # 4. Cloudflare trace fallback
   body=$("${CURL_BASE[@]}" -A "curl/8.0" "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null) || true
   if [[ "$body" == *'ip='* ]]; then
     REAL_IP=$(printf '%s\n' "$body" | sed -n 's/^ip=//p' | head -n 1)
@@ -354,29 +301,33 @@ fetch_real_ip_info() {
   return 1
 }
 
-format_probe_line() {
-  local cc="$1" code="$2" body_file="$3"
+print_row() {
+  local svc="$1" cc="$2" code="$3" body_file="$4"
   local dbg=""
-  [[ "$VERBOSE" -eq 1 ]] && dbg=" ${C_DIM}[HTTP ${code}]${C_RST}"
+  [[ "$VERBOSE" -eq 1 ]] && dbg="  ${C_DIM}[${code}]${C_RST}"
 
   if [[ -n "$cc" ]]; then
-    local name
-    name=$(format_cc "$cc")
+    local cn
+    cn=$(country_name "$cc")
     if [[ "$cc" == "CN" ]]; then
-      printf '%s%s%s  %s✖ 已送中%s%s' "$C_BRED" "$name" "$C_RST" "$C_RED" "$C_RST" "$dbg"
+      printf '  %s%-10s%s %s✖  %s%s  %s%s · 送中%s%s\n' \
+        "$C_DIM" "$svc" "$C_RST" "$C_BRED" "$cc" "$C_RST" "$C_RED" "${cn:-$cc}" "$C_RST" "$dbg"
     elif is_restricted_cc "$cc" && [[ "$cc" != "$REAL_CC" ]]; then
-      printf '%s%s%s  %s✖ 误判为受限地区%s%s' "$C_BRED" "$name" "$C_RST" "$C_RED" "$C_RST" "$dbg"
+      printf '  %s%-10s%s %s✖  %s%s  %s%s · 受限%s%s\n' \
+        "$C_DIM" "$svc" "$C_RST" "$C_BRED" "$cc" "$C_RST" "$C_RED" "${cn:-$cc}" "$C_RST" "$dbg"
     elif [[ -n "$REAL_CC" && "$cc" != "$REAL_CC" ]]; then
-      printf '%s%s%s  %s▲ 与实际位置不一致%s%s' "$C_BYELLOW" "$name" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
+      printf '  %s%-10s%s %s▲  %s%s  %s%s · 偏移%s%s\n' \
+        "$C_DIM" "$svc" "$C_RST" "$C_BYELLOW" "$cc" "$C_RST" "$C_YELLOW" "${cn:-$cc}" "$C_RST" "$dbg"
     else
-      printf '%s%s%s  %s✔ 与实际位置一致%s%s' "$C_BGREEN" "$name" "$C_RST" "$C_GREEN" "$C_RST" "$dbg"
+      printf '  %s%-10s%s %s✔  %s%s  %s%s%s\n' \
+        "$C_DIM" "$svc" "$C_RST" "$C_BGREEN" "$cc" "$C_RST" "${cn:-}" "" "$dbg"
     fi
   elif file_is_blocked "$body_file" || [[ "$code" == "403" || "$code" == "451" ]]; then
-    printf '%s请求被风控拦截%s%s' "$C_YELLOW" "$C_RST" "$dbg"
+    printf '  %s%-10s%s %s-  --  拦截%s%s\n' "$C_DIM" "$svc" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
   elif [[ "$code" == "000" || -z "$code" ]]; then
-    printf '%s连接超时或无法访问%s%s' "$C_YELLOW" "$C_RST" "$dbg"
+    printf '  %s%-10s%s %s-  --  超时%s%s\n' "$C_DIM" "$svc" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
   else
-    printf '%s未能获取地区信息%s%s' "$C_YELLOW" "$C_RST" "$dbg"
+    printf '  %s%-10s%s %s-  --  未知%s%s\n' "$C_DIM" "$svc" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
   fi
 }
 
@@ -399,8 +350,6 @@ run_check() {
   if ! fetch_real_ip_info; then
     ip_ok=0
     if [[ "$MODE" == "auto" && "$ip_ver" == "6" ]]; then
-      printf '  %s○%s %s%-5s%s %s当前机器无公网 IPv6，已跳过%s\n\n' \
-        "$C_DIM" "$C_RST" "$C_DIM" "$label" "$C_RST" "$C_DIM" "$C_RST"
       return 99
     fi
   fi
@@ -420,7 +369,6 @@ run_check() {
     -H "Accept-Language: en-US,en;q=0.9"
   )
 
-  # 并发请求 Meta 全家桶 4 个公开端点
   fetch_to_file "$work/meta.html" "$work/meta.code" "https://www.meta.com/legal/" "${BASE_HEADERS[@]}" &
   local pid_meta=$!
   fetch_to_file "$work/fb.html"   "$work/fb.code"   "https://www.facebook.com/business/" "${LANG_HEADERS[@]}" &
@@ -444,18 +392,16 @@ run_check() {
   ig_cc=$(parse_instagram_file "$work/ig.html")
   wa_cc=$(parse_whatsapp_file "$work/wa.html")
 
-  # 统计 4 源结果
-  local -a names=("Meta 官网" "Facebook" "Instagram" "WhatsApp")
+  local -a names=("Meta" "Facebook" "Instagram" "WhatsApp")
   local -a codes=("$meta_cc" "$fb_cc" "$ig_cc" "$wa_cc")
-  local -a cn_list=() restricted_list=() diff_list=() valid_ccs=()
-  local ok_cnt=0 i nm cc first_cc="" all_same=1
+  local -a cn_names=() res_names=() res_ccs=()
+  local ok_cnt=0 i nm cc first_cc="" all_same=1 res_same=1 first_res=""
 
   for i in 0 1 2 3; do
     nm="${names[$i]}"
     cc="${codes[$i]}"
     [[ -z "$cc" ]] && continue
     ((ok_cnt+=1))
-    valid_ccs+=("$cc")
     if [[ -z "$first_cc" ]]; then
       first_cc="$cc"
     elif [[ "$cc" != "$first_cc" ]]; then
@@ -463,95 +409,86 @@ run_check() {
     fi
 
     if [[ "$cc" == "CN" ]]; then
-      cn_list+=("$nm")
+      cn_names+=("$nm")
     elif is_restricted_cc "$cc" && [[ "$cc" != "$REAL_CC" ]]; then
-      restricted_list+=("${nm}→$(format_cc "$cc")")
-    elif [[ -n "$REAL_CC" && "$cc" != "$REAL_CC" ]]; then
-      diff_list+=("${nm}→$(format_cc "$cc")")
+      res_names+=("$nm")
+      res_ccs+=("$cc")
+      if [[ -z "$first_res" ]]; then
+        first_res="$cc"
+      elif [[ "$cc" != "$first_res" ]]; then
+        res_same=0
+      fi
     fi
   done
 
-  # 综合判定
-  local rc=0 dot_color="$C_BGREEN" bar_color="$C_GREEN" verdict=""
-  if [[ "${#cn_list[@]}" -gt 0 ]]; then
+  # 标题行
+  local loc=""
+  if [[ "$ip_ok" -eq 1 ]]; then
+    loc=$(cc_with_cn "$REAL_CC")
+    [[ -n "$REAL_CITY" ]] && loc+=" · ${REAL_CITY}"
+    [[ "$VERBOSE" -eq 1 && -n "$REAL_ORG" ]] && loc+=" · ${REAL_ORG}"
+  else
+    loc="归属未知"
+  fi
+
+  printf '\n'
+  printf '  %s%s%s  %s%s%s  %s%s%s\n' \
+    "$C_BOLD" "$label" "$C_RST" \
+    "$C_BCYAN" "${REAL_IP:-未知}" "$C_RST" \
+    "$C_DIM" "$loc" "$C_RST"
+  printf '  %s─────────────────────────────────────────%s\n' "$C_DIM" "$C_RST"
+
+  print_row "Meta"      "$meta_cc" "$meta_code" "$work/meta.html"
+  print_row "Facebook"  "$fb_cc"   "$fb_code"   "$work/fb.html"
+  print_row "Instagram" "$ig_cc"   "$ig_code"   "$work/ig.html"
+  print_row "WhatsApp"  "$wa_cc"   "$wa_code"   "$work/wa.html"
+
+  printf '  %s─────────────────────────────────────────%s\n' "$C_DIM" "$C_RST"
+
+  # 精简结论行
+  local rc=0
+  if [[ "${#cn_names[@]}" -gt 0 ]]; then
     rc=1
-    dot_color="$C_BRED"
-    bar_color="$C_RED"
-    if [[ "${#cn_list[@]}" -eq "$ok_cnt" ]]; then
-      verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}Meta 全家桶均判定为中国大陆 (CN)${C_RST}"
+    if [[ "${#cn_names[@]}" -eq "$ok_cnt" ]]; then
+      printf '  %s✖ 送中%s  %s%s/4 判定为中国大陆 (CN)%s\n' \
+        "$C_BRED" "$C_RST" "$C_DIM" "$ok_cnt" "$C_RST"
     else
-      verdict="${C_BRED}✖ 已送中${C_RST}  ${C_DIM}$(join_list '、' "${cn_list[@]}") 已判定为中国大陆 (CN)${C_RST}"
+      printf '  %s✖ 送中%s  %s%s 判定为中国大陆 (CN)%s\n' \
+        "$C_BRED" "$C_RST" "$C_DIM" "$(join_list ' / ' "${cn_names[@]}")" "$C_RST"
     fi
   elif [[ "$ok_cnt" -eq 0 ]]; then
     rc=3
-    dot_color="$C_BYELLOW"
-    bar_color="$C_YELLOW"
-    verdict="${C_BYELLOW}? 检测失败${C_RST}  ${C_DIM}无法读取地区，请检查网络或代理${C_RST}"
-  elif [[ "${#restricted_list[@]}" -gt 0 ]]; then
+    printf '  %s? 失败%s  %s无法读取地区信息%s\n' "$C_BYELLOW" "$C_RST" "$C_DIM" "$C_RST"
+  elif [[ "${#res_names[@]}" -gt 0 ]]; then
     rc=2
-    dot_color="$C_BRED"
-    bar_color="$C_RED"
-    verdict="${C_BRED}✖ 误判为受限地区${C_RST}  ${C_DIM}$(join_list '，' "${restricted_list[@]}")${C_RST}"
+    if [[ "$res_same" -eq 1 ]]; then
+      if [[ "${#res_names[@]}" -eq 1 ]]; then
+        printf '  %s✖ 异常%s  %s%s 判定为受限地区 (%s)%s\n' \
+          "$C_BRED" "$C_RST" "$C_DIM" "${res_names[0]}" "$(cc_with_cn "$first_res")" "$C_RST"
+      else
+        printf '  %s✖ 异常%s  %s%s/4 判定为受限地区 (%s)%s\n' \
+          "$C_BRED" "$C_RST" "$C_DIM" "${#res_names[@]}" "$(cc_with_cn "$first_res")" "$C_RST"
+      fi
+    else
+      local -a pairs=()
+      for i in "${!res_names[@]}"; do
+        pairs+=("${res_names[$i]}(${res_ccs[$i]})")
+      done
+      printf '  %s✖ 异常%s  %s%s 判定为受限地区%s\n' \
+        "$C_BRED" "$C_RST" "$C_DIM" "$(join_list ' / ' "${pairs[@]}")" "$C_RST"
+    fi
   elif [[ "$all_same" -eq 0 ]]; then
     rc=2
-    dot_color="$C_BYELLOW"
-    bar_color="$C_YELLOW"
-    if [[ "${#diff_list[@]}" -gt 0 ]]; then
-      verdict="${C_BYELLOW}▲ 判定不一致${C_RST}  ${C_DIM}偏移项: $(join_list '，' "${diff_list[@]}")${C_RST}"
-    else
-      verdict="${C_BYELLOW}▲ 判定不一致${C_RST}  ${C_DIM}各平台识别地区存在差异，存在风控风险${C_RST}"
-    fi
+    printf '  %s▲ 偏移%s  %s各平台判定不一致%s\n' "$C_BYELLOW" "$C_RST" "$C_DIM" "$C_RST"
   elif [[ -n "$REAL_CC" && "$first_cc" != "$REAL_CC" ]]; then
     rc=2
-    dot_color="$C_BYELLOW"
-    bar_color="$C_YELLOW"
-    verdict="${C_BYELLOW}▲ 地区偏移${C_RST}  ${C_DIM}实际为 $(format_cc "$REAL_CC")，但 Meta 系均识别为 $(format_cc "$first_cc")${C_RST}"
+    printf '  %s▲ 偏移%s  %s实际 %s，判定为 %s%s\n' \
+      "$C_BYELLOW" "$C_RST" "$C_DIM" "$REAL_CC" "$(cc_with_cn "$first_cc")" "$C_RST"
   else
     rc=0
-    dot_color="$C_BGREEN"
-    bar_color="$C_GREEN"
-    if [[ "$ok_cnt" -eq 4 ]]; then
-      verdict="${C_BGREEN}✔ 正常未送中${C_RST}  ${C_DIM}4 项均识别为 $(format_cc "$first_cc")，与实际位置一致${C_RST}"
-    else
-      verdict="${C_BGREEN}✔ 正常未送中${C_RST}  ${C_DIM}${ok_cnt}/4 项成功，均识别为 $(format_cc "$first_cc")${C_RST}"
-    fi
+    printf '  %s✔ 正常%s  %s%s/4 一致 (%s)%s\n' \
+      "$C_BGREEN" "$C_RST" "$C_DIM" "$ok_cnt" "$(cc_with_cn "$first_cc")" "$C_RST"
   fi
-
-  # 渲染卡片
-  printf '  %s●%s %s%s%s  %s%s%s\n' \
-    "$dot_color" "$C_RST" \
-    "$C_BOLD" "$label" "$C_RST" \
-    "$C_BCYAN" "${REAL_IP:-未知出口}" "$C_RST"
-
-  if [[ "$ip_ok" -eq 1 ]]; then
-    local geo_str
-    geo_str=$(format_cc "${REAL_CC:-未知}")
-    [[ -n "$REAL_CITY" ]] && geo_str+=" · ${REAL_CITY}"
-    [[ -n "$REAL_ORG" ]] && geo_str+="  ${C_DIM}(${REAL_ORG})${C_RST}"
-    printf '  %s│%s %s实际位置  %s  %s\n' "$bar_color" "$C_RST" "$C_DIM" "$C_RST" "$geo_str"
-  else
-    printf '  %s│%s %s实际位置  %s  %s获取失败（已继续检测 Meta）%s\n' \
-      "$bar_color" "$C_RST" "$C_DIM" "$C_RST" "$C_YELLOW" "$C_RST"
-  fi
-
-  printf '  %s│%s %sMeta 官网 %s  %s\n' \
-    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
-    "$(format_probe_line "$meta_cc" "$meta_code" "$work/meta.html")"
-
-  printf '  %s│%s %sFacebook  %s  %s\n' \
-    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
-    "$(format_probe_line "$fb_cc" "$fb_code" "$work/fb.html")"
-
-  printf '  %s│%s %sInstagram %s  %s\n' \
-    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
-    "$(format_probe_line "$ig_cc" "$ig_code" "$work/ig.html")"
-
-  printf '  %s│%s %sWhatsApp  %s  %s\n' \
-    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" \
-    "$(format_probe_line "$wa_cc" "$wa_code" "$work/wa.html")"
-
-  printf '  %s└%s %s检测结论  %s  %s\n\n' \
-    "$bar_color" "$C_RST" "$C_DIM" "$C_RST" "$verdict"
 
   return "$rc"
 }
@@ -560,7 +497,6 @@ merge_rc() {
   local cur="$1" nxt="$2"
   [[ "$nxt" -eq 99 ]] && { printf '%s' "$cur"; return; }
   [[ "$cur" -eq 99 ]] && { printf '%s' "$nxt"; return; }
-  # 优先级: 1(送中) > 2(异常/偏移) > 3(失败) > 0(正常)
   if [[ "$cur" -eq 1 || "$nxt" -eq 1 ]]; then printf '1'
   elif [[ "$cur" -eq 2 || "$nxt" -eq 2 ]]; then printf '2'
   elif [[ "$cur" -eq 3 || "$nxt" -eq 3 ]]; then printf '3'
@@ -570,12 +506,10 @@ merge_rc() {
 
 TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t meta-check)
 
-print_banner
-
 FINAL_RC=99
 
 if [[ -n "$PROXY" && "$MODE" == "auto" ]]; then
-  run_check "代理出口" ""
+  run_check "Proxy" ""
   FINAL_RC=$?
 elif [[ "$MODE" == "4" ]]; then
   run_check "IPv4" "4"
@@ -590,7 +524,6 @@ else
   FINAL_RC=$(merge_rc "$FINAL_RC" "$?")
 fi
 
-print_footer
-
+printf '\n'
 [[ "$FINAL_RC" -eq 99 ]] && FINAL_RC=3
 exit "$FINAL_RC"
