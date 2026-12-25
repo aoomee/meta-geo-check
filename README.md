@@ -1,8 +1,10 @@
 # meta-geo-check
 
-轻量、零依赖的 Shell 脚本，并发检测 **Meta / Facebook / Instagram / WhatsApp** 四个公开端点，判断 VPS 或代理出口 IP 是否被「送中（CN）」或误判到受限地区。
+轻量、零依赖的 Shell 工具集：
+- `meta-check.sh`：并发检测 **Meta / Facebook / Instagram / WhatsApp** 四个公开端点，判断 VPS 或代理出口 IP 是否被「送中（CN）」或误判到受限地区。
+- `ipv6.sh`：当 VPS 出现 IPv4 干净但 IPv6 送中时，一键安全关闭 / 恢复外网 IPv6（重启持久化 + 防 SSH 自锁 + 默认保留 `lo` 回环）。
 
-## 一键运行
+## 一、Meta 送中检测
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/meta-check.sh)
@@ -21,7 +23,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/m
 bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/meta-check.sh) -v
 ```
 
-## 终端效果
+效果示例：
 
 ```text
   IPv4  103.254.63.126  CA 加拿大 · Toronto
@@ -34,8 +36,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/m
   ✖ 异常  3/4 判定为受限地区 (IR 伊朗)
 ```
 
-## 检测源
-
 | 平台 | 接口 | 字段 |
 | --- | --- | --- |
 | Meta | `meta.com/legal/` | `DollyLocalizationConfig.country` |
@@ -43,9 +43,22 @@ bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/m
 | Instagram | `instagram.com/` | `PolarisSiteData.country_code` |
 | WhatsApp | `whatsapp.com/` | `ipCountry` |
 
-## 退出码
+退出码：`0` 正常 · `1` 送中（CN） · `2` 受限/偏移/不一致 · `3` 检测失败
 
-`0` 正常 · `1` 送中（CN） · `2` 受限/偏移/不一致 · `3` 检测失败
+## 二、一键关闭 / 恢复 IPv6
+
+IPv4 正常但 IPv6 送中时，可直接关闭外网 IPv6（默认保留 `lo` 回环避免 Nginx / Docker / Xray 报错，且自动配置 `sysctl.d + systemd` 防止 Netplan 重启还原）：
+
+```bash
+# 一键关闭外网 IPv6（立即生效 + 重启持久）
+bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/ipv6.sh) off
+
+# 查看当前状态
+bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/ipv6.sh)
+
+# 后悔了一键恢复 IPv6
+bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/ipv6.sh) on
+```
 
 ## License
 
