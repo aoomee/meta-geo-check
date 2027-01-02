@@ -1,7 +1,7 @@
 # meta-geo-check
 
 轻量、零依赖的 Shell 工具集：
-- `meta-check.sh`：并发检测 **Meta / Facebook / Instagram / WhatsApp** 四个公开端点，判断 VPS 或代理出口 IP 是否被「送中（CN）」或误判到受限地区。
+- `meta-check.sh`：并发检测 **Meta / Facebook / Instagram / WhatsApp / Meta AI** 五个公开端点，判断 VPS 或代理出口 IP 是否被「送中（CN）」、误判受限地区或无法使用 Meta AI。
 - `ipv6.sh`：当 VPS 出现 IPv4 干净但 IPv6 送中时，一键安全关闭 / 恢复外网 IPv6（重启持久化 + 防 SSH 自锁 + 默认保留 `lo` 回环）。
 
 ## 一、Meta 送中检测
@@ -26,14 +26,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/m
 效果示例：
 
 ```text
-  IPv4  103.254.63.126  CA 加拿大 · Toronto
+  IPv4  104.28.12.34  US 美国 · Irvine
   ─────────────────────────────────────────
-  Meta       ✔  CA  加拿大
-  Facebook   ✖  IR  伊朗 · 受限
-  Instagram  ✖  IR  伊朗 · 受限
-  WhatsApp   ✖  IR  伊朗 · 受限
+  Meta       ✔  US  美国
+  Facebook   ✔  US  美国
+  Instagram  ✔  US  美国
+  WhatsApp   ✔  US  美国
+  Meta AI    ✔  OK  可用 (ROW)
   ─────────────────────────────────────────
-  ✖ 异常  3/4 判定为受限地区 (IR 伊朗)
+  ✔ 正常  4/4 一致 (US 美国) · Meta AI 可用
 ```
 
 | 平台 | 接口 | 字段 |
@@ -42,6 +43,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/aoomee/meta-geo-check/main/m
 | Facebook | `facebook.com/business/` | `country` (`salesRegion`) |
 | Instagram | `instagram.com/` | `PolarisSiteData.country_code` |
 | WhatsApp | `whatsapp.com/` | `ipCountry` |
+| Meta AI | `meta.ai/api/graphql` | `tosRegion` / `cause` |
 
 退出码：`0` 正常 · `1` 送中（CN） · `2` 受限/偏移/不一致 · `3` 检测失败
 

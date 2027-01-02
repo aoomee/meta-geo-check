@@ -23,6 +23,7 @@ USE_COLOR=1
 [[ -t 1 ]] || USE_COLOR=0
 
 UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+META_AI_DOC_ID="d5ff0463f8b75bb1fef52160099fcd8c"
 
 TMP_DIR=""
 cleanup() {
@@ -43,7 +44,7 @@ usage() {
       --no-color          关闭彩色输出
   -h, --help              显示帮助
 
-退出码: 0=正常  1=送中(CN)  2=异常/偏移  3=失败
+退出码: 0=正常  1=送中(CN)  2=异常/偏移/受限  3=失败
 EOF
 }
 
@@ -252,6 +253,38 @@ parse_whatsapp_file() {
   to_upper "$c"
 }
 
+parse_meta_ai_file() {
+  # Sets META_AI_STATE (ok|blocked|unknown) and META_AI_DETAIL
+  local f="$1"
+  META_AI_STATE="unknown"
+  META_AI_DETAIL=""
+  [[ -s "$f" ]] || return 0
+
+  local cause tos
+  cause=$(grep -oE '"cause"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"' "$f" \
+    | head -n 1 | sed -E 's/.*"cause"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
+  tos=$(grep -oE '"tosRegion"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"' "$f" \
+    | head -n 1 | sed -E 's/.*"tosRegion"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
+
+  if [[ -n "$cause" ]]; then
+    META_AI_STATE="blocked"
+    META_AI_DETAIL="$cause"
+  elif [[ -n "$tos" ]]; then
+    local tos_up
+    tos_up=$(to_upper "$tos")
+    case "$tos_up" in
+      CN|*BLOCK*|*RESTRICT*|*UNSUPPORTED*)
+        META_AI_STATE="blocked"
+        META_AI_DETAIL="$tos_up"
+        ;;
+      *)
+        META_AI_STATE="ok"
+        META_AI_DETAIL="$tos_up"
+        ;;
+    esac
+  fi
+}
+
 file_is_blocked() {
   local f="$1"
   [[ -s "$f" ]] && grep -qE '__rd_verify_|executeChallenge|Temporarily Blocked' "$f" 2>/dev/null
@@ -331,6 +364,26 @@ print_row() {
   fi
 }
 
+print_meta_ai_row() {
+  local state="$1" detail="$2" code="$3" body_file="$4"
+  local dbg=""
+  [[ "$VERBOSE" -eq 1 ]] && dbg="  ${C_DIM}[${code}]${C_RST}"
+
+  if [[ "$state" == "ok" ]]; then
+    printf '  %s%-10s%s %s✔  OK%s  可用 %s(%s)%s%s\n' \
+      "$C_DIM" "Meta AI" "$C_RST" "$C_BGREEN" "$C_RST" "$C_DIM" "$detail" "$C_RST" "$dbg"
+  elif [[ "$state" == "blocked" ]]; then
+    printf '  %s%-10s%s %s✖  NO%s  %s不可用%s %s(%s)%s%s\n' \
+      "$C_DIM" "Meta AI" "$C_RST" "$C_BRED" "$C_RST" "$C_RED" "$C_RST" "$C_DIM" "$detail" "$C_RST" "$dbg"
+  elif file_is_blocked "$body_file" || [[ "$code" == "403" || "$code" == "451" ]]; then
+    printf '  %s%-10s%s %s-  --  拦截%s%s\n' "$C_DIM" "Meta AI" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
+  elif [[ "$code" == "000" || -z "$code" ]]; then
+    printf '  %s%-10s%s %s-  --  超时%s%s\n' "$C_DIM" "Meta AI" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
+  else
+    printf '  %s%-10s%s %s-  --  未知%s%s\n' "$C_DIM" "Meta AI" "$C_RST" "$C_YELLOW" "$C_RST" "$dbg"
+  fi
+}
+
 join_list() {
   local sep="$1"
   shift
@@ -368,6 +421,13 @@ run_check() {
     "${BASE_HEADERS[@]}"
     -H "Accept-Language: en-US,en;q=0.9"
   )
+  local -a AI_HEADERS=(
+    -A "$UA"
+    -H "Content-Type: application/json"
+    -H "Origin: https://www.meta.ai"
+    -H "Referer: https://www.meta.ai/"
+    -d "{\"doc_id\":\"${META_AI_DOC_ID}\",\"variables\":{}}"
+  )
 
   fetch_to_file "$work/meta.html" "$work/meta.code" "https://www.meta.com/legal/" "${BASE_HEADERS[@]}" &
   local pid_meta=$!
@@ -377,20 +437,25 @@ run_check() {
   local pid_ig=$!
   fetch_to_file "$work/wa.html"   "$work/wa.code"   "https://www.whatsapp.com/" "${LANG_HEADERS[@]}" &
   local pid_wa=$!
+  fetch_to_file "$work/ai.json"   "$work/ai.code"   "https://www.meta.ai/api/graphql" "${AI_HEADERS[@]}" &
+  local pid_ai=$!
 
-  wait "$pid_meta" "$pid_fb" "$pid_ig" "$pid_wa" 2>/dev/null || true
+  wait "$pid_meta" "$pid_fb" "$pid_ig" "$pid_wa" "$pid_ai" 2>/dev/null || true
 
-  local meta_code fb_code ig_code wa_code
+  local meta_code fb_code ig_code wa_code ai_code
   meta_code=$(cat "$work/meta.code" 2>/dev/null || printf '000')
   fb_code=$(cat "$work/fb.code" 2>/dev/null || printf '000')
   ig_code=$(cat "$work/ig.code" 2>/dev/null || printf '000')
   wa_code=$(cat "$work/wa.code" 2>/dev/null || printf '000')
+  ai_code=$(cat "$work/ai.code" 2>/dev/null || printf '000')
 
   local meta_cc fb_cc ig_cc wa_cc
   meta_cc=$(parse_meta_legal_file "$work/meta.html")
   fb_cc=$(parse_fb_business_file "$work/fb.html")
   ig_cc=$(parse_instagram_file "$work/ig.html")
   wa_cc=$(parse_whatsapp_file "$work/wa.html")
+  parse_meta_ai_file "$work/ai.json"
+  local ai_state="$META_AI_STATE" ai_detail="$META_AI_DETAIL"
 
   local -a names=("Meta" "Facebook" "Instagram" "WhatsApp")
   local -a codes=("$meta_cc" "$fb_cc" "$ig_cc" "$wa_cc")
@@ -442,6 +507,7 @@ run_check() {
   print_row "Facebook"  "$fb_cc"   "$fb_code"   "$work/fb.html"
   print_row "Instagram" "$ig_cc"   "$ig_code"   "$work/ig.html"
   print_row "WhatsApp"  "$wa_cc"   "$wa_code"   "$work/wa.html"
+  print_meta_ai_row     "$ai_state" "$ai_detail" "$ai_code" "$work/ai.json"
 
   printf '  %s─────────────────────────────────────────%s\n' "$C_DIM" "$C_RST"
 
@@ -456,7 +522,7 @@ run_check() {
       printf '  %s✖ 送中%s  %s%s 判定为中国大陆 (CN)%s\n' \
         "$C_BRED" "$C_RST" "$C_DIM" "$(join_list ' / ' "${cn_names[@]}")" "$C_RST"
     fi
-  elif [[ "$ok_cnt" -eq 0 ]]; then
+  elif [[ "$ok_cnt" -eq 0 && "$ai_state" == "unknown" ]]; then
     rc=3
     printf '  %s? 失败%s  %s无法读取地区信息%s\n' "$C_BYELLOW" "$C_RST" "$C_DIM" "$C_RST"
   elif [[ "${#res_names[@]}" -gt 0 ]]; then
@@ -480,14 +546,25 @@ run_check() {
   elif [[ "$all_same" -eq 0 ]]; then
     rc=2
     printf '  %s▲ 偏移%s  %s各平台判定不一致%s\n' "$C_BYELLOW" "$C_RST" "$C_DIM" "$C_RST"
-  elif [[ -n "$REAL_CC" && "$first_cc" != "$REAL_CC" ]]; then
+  elif [[ -n "$REAL_CC" && -n "$first_cc" && "$first_cc" != "$REAL_CC" ]]; then
     rc=2
     printf '  %s▲ 偏移%s  %s实际 %s，判定为 %s%s\n' \
       "$C_BYELLOW" "$C_RST" "$C_DIM" "$REAL_CC" "$(cc_with_cn "$first_cc")" "$C_RST"
+  elif [[ "$ai_state" == "blocked" ]]; then
+    rc=2
+    if [[ -n "$first_cc" ]]; then
+      printf '  %s▲ 受限%s  %s地区一致 (%s)，但 Meta AI 不可用%s\n' \
+        "$C_BYELLOW" "$C_RST" "$C_DIM" "$(cc_with_cn "$first_cc")" "$C_RST"
+    else
+      printf '  %s▲ 受限%s  %sMeta AI 不可用 (%s)%s\n' \
+        "$C_BYELLOW" "$C_RST" "$C_DIM" "$ai_detail" "$C_RST"
+    fi
   else
     rc=0
-    printf '  %s✔ 正常%s  %s%s/4 一致 (%s)%s\n' \
-      "$C_BGREEN" "$C_RST" "$C_DIM" "$ok_cnt" "$(cc_with_cn "$first_cc")" "$C_RST"
+    local ai_note=""
+    [[ "$ai_state" == "ok" ]] && ai_note=" · Meta AI 可用"
+    printf '  %s✔ 正常%s  %s%s/4 一致 (%s)%s%s\n' \
+      "$C_BGREEN" "$C_RST" "$C_DIM" "$ok_cnt" "$(cc_with_cn "$first_cc")" "$ai_note" "$C_RST"
   fi
 
   return "$rc"
